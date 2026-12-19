@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import fnmatch
 import os
 import shutil
@@ -11,12 +12,28 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from coding_agent.tools.base import ErrorCode
 
 DEFAULT_IGNORE_PATTERNS = (
+    ".git",
+    ".hg",
+    ".svn",
     "__pycache__",
     "*.pyc",
+    "*.pyo",
     ".pytest_cache",
-    ".venv",
-    ".venv-*",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".hypothesis",
+    ".venv*",
+    "venv",
     "node_modules",
+    "build",
+    "dist",
+    "*.egg-info",
+    ".tox",
+    ".nox",
+    ".eggs",
+    "htmlcov",
+    ".coding_agent_state",
+    ".coding_agent",
 )
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -81,17 +98,25 @@ def _is_within(child: Path, parent: Path) -> bool:
         return False
 
 
-def _repo_map_ignored(name: str) -> bool:
-    if name == ".git":
-        return True
+def is_ignored_workspace_name(name: str) -> bool:
+    """Return True when a copy/diff/repo-map entry is runtime or VCS noise."""
     return any(fnmatch.fnmatch(name, pattern) for pattern in DEFAULT_IGNORE_PATTERNS)
 
 
-def _python_symbol_lines(source: str, filename: str) -> list[str]:
+def _repo_map_ignored(name: str) -> bool:
+    return is_ignored_workspace_name(name)
+
+
+def _parse_python_symbols(source: str, filename: str) -> tuple[list[str], str | None]:
     try:
         tree = ast.parse(source, filename=filename)
-    except (SyntaxError, ValueError):
-        return []
+    except SyntaxError as exc:
+        lineno = exc.lineno if exc.lineno is not None else 0
+        message = " ".join(str(exc.msg or "invalid syntax").split())
+        return [], f"[SyntaxError line {lineno}: {message}]"
+    except ValueError as exc:
+        message = " ".join(str(exc).split()) or type(exc).__name__
+        return [], f"[SyntaxError line 1: {message}]"
     lines: list[str] = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
@@ -109,16 +134,39 @@ def _python_symbol_lines(source: str, filename: str) -> list[str]:
                 except Exception:
                     pass
             lines.append(signature)
-    return lines
+    return lines, None
+
+
+def _repo_map_sort_key(relative: str) -> tuple[int, str, str]:
+    lowered = relative.lower()
+    parts = lowered.split("/")
+    name = parts[-1]
+    if any(part == "problem_statements" for part in parts[:-1]):
+        return (0, lowered, relative)
+    if len(parts) == 1 and (name.startswith("readme") or name == "pyproject.toml"):
+        return (0, lowered, relative)
+    if len(parts) == 1 and (
+        name in {"setup.py", "setup.cfg", "tox.ini", "pytest.ini"}
+        or name.startswith("requirements")
+        or name.startswith("license")
+    ):
+        return (1, lowered, relative)
+    if any(part in {"tests", "test"} for part in parts[:-1]) or name.startswith("test_"):
+        return (4, lowered, relative)
+    if any(part in {"docs", "doc"} for part in parts[:-1]):
+        return (3, lowered, relative)
+    if lowered.endswith(".py"):
+        return (2, lowered, relative)
+    return (5, lowered, relative)
 
 
 def build_repo_map(workspace_dir: Path, *, max_files: int = 40, max_chars: int = 3000) -> str:
     """Build a small deterministic repository map for the initial user message.
 
-    Only file paths, top-level Python class names and def/async def signatures
-    are emitted.  Ignored caches/virtualenvs are skipped, paths are sorted
-    lexicographically, syntax-broken .py files degrade to filename-only, and
-    either budget emits an explicit omitted-file count.
+    Metadata (problem_statements, README*, pyproject.toml) is prioritized,
+    then source, docs, tests and miscellaneous files; ties sort by path.
+    Syntax-broken .py files get an inline SyntaxError marker instead of being
+    silently hidden.  Either budget emits an explicit omitted-file count.
     """
     if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 0:
         raise ValueError("max_files 必须是非负整数")
@@ -150,7 +198,7 @@ def build_repo_map(workspace_dir: Path, *, max_files: int = 40, max_chars: int =
             except (OSError, ValueError, WorkspaceError):
                 continue
             files.append((relative, path))
-    files.sort(key=lambda item: item[0])
+    files.sort(key=lambda item: _repo_map_sort_key(item[0]))
     total_files = len(files)
     candidates = files[:max_files]
 
@@ -162,8 +210,12 @@ def build_repo_map(workspace_dir: Path, *, max_files: int = 40, max_chars: int =
                 source = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 source = ""
-            for symbol in _python_symbol_lines(source, relative):
-                lines.append("  " + symbol)
+            symbols, syntax_marker = _parse_python_symbols(source, relative)
+            if syntax_marker is not None:
+                lines = [f"{relative}  # {syntax_marker}"]
+            else:
+                for symbol in symbols:
+                    lines.append("  " + symbol)
         blocks.append("\n".join(lines))
 
     included: list[str] = []
@@ -174,8 +226,6 @@ def build_repo_map(workspace_dir: Path, *, max_files: int = 40, max_chars: int =
         if omitted > 0:
             note = f"... [truncated] 省略了 {omitted} 个文件"
             text = text + ("\n" + note if text else note)
-        else:
-            note = ""
         if len(text) <= max_chars:
             included.append(block)
         else:
@@ -191,6 +241,145 @@ def build_repo_map(workspace_dir: Path, *, max_files: int = 40, max_chars: int =
     return text
 
 
+def _handle_remove_readonly(func, path, exc):
+    """shutil.rmtree callback: clear the Windows read-only bit and retry."""
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    except OSError:
+        pass
+    try:
+        func(path)
+    except OSError:
+        raise exc
+
+
+def remove_workspace_tree(path: Path) -> None:
+    """Remove a workspace tree, tolerating read-only files and directories."""
+    target = Path(path)
+    try:
+        shutil.rmtree(target, onexc=_handle_remove_readonly)
+    except TypeError:  # pragma: no cover - older Python compatibility
+        def _onerror(func, failing_path, exc_info):
+            _handle_remove_readonly(func, failing_path, exc_info[1])
+
+        shutil.rmtree(target, onerror=_onerror)
+
+
+def _iter_workspace_files(root: Path) -> dict[str, Path]:
+    """Enumerate copy/diff-visible files using the exact shared ignore rules."""
+    files: dict[str, Path] = {}
+    for current, directories, names in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        directories[:] = sorted(
+            name
+            for name in directories
+            if not is_ignored_workspace_name(name)
+            and not (current_path / name).is_symlink()
+        )
+        for name in sorted(names):
+            if is_ignored_workspace_name(name):
+                continue
+            path = current_path / name
+            if path.is_symlink():
+                continue
+            files[path.relative_to(root).as_posix()] = path
+    return files
+
+
+def _file_diff(relative: str, status: str, before, after):
+    """Return (unified_diff_text, additions, deletions, binary)."""
+    before_bytes = before if before is not None else b""
+    after_bytes = after if after is not None else b""
+    binary = b"\x00" in before_bytes or b"\x00" in after_bytes
+    old_label = f"a/{relative}" if before is not None else "/dev/null"
+    new_label = f"b/{relative}" if after is not None else "/dev/null"
+    if not binary:
+        try:
+            before_text = before_bytes.decode("utf-8")
+            after_text = after_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            binary = True
+    if binary:
+        text = f"Binary files {old_label} and {new_label} differ"
+        return text + "\n", 0, 0, True
+
+    diff_lines = list(
+        difflib.unified_diff(
+            before_text.splitlines(),
+            after_text.splitlines(),
+            fromfile=old_label,
+            tofile=new_label,
+            lineterm="",
+        )
+    )
+    additions = 0
+    deletions = 0
+    for line in diff_lines[2:]:
+        if line.startswith("+"):
+            additions += 1
+        elif line.startswith("-"):
+            deletions += 1
+    text = "\n".join(diff_lines)
+    if text:
+        text += "\n"
+    return text, additions, deletions, False
+
+
+def compute_workspace_diff(workspace_dir, source_repo):
+    """Return (unified_diff, file_entries) using the shared copy ignore rules.
+
+    Ignored VCS/runtime/build artifacts are skipped on both sides, so they can
+    never surface as false additions or deletions in submit_fix payloads.
+    """
+    workspace_root = Path(workspace_dir).expanduser().resolve()
+    source_root = Path(source_repo).expanduser().resolve()
+    if not workspace_root.is_dir():
+        raise WorkspaceError(ErrorCode.FILE_NOT_FOUND, f"工作区目录不存在：{workspace_dir}")
+    if not source_root.is_dir():
+        raise WorkspaceError(ErrorCode.FILE_NOT_FOUND, f"源仓库目录不存在：{source_repo}")
+    source_files = _iter_workspace_files(source_root)
+    workspace_files = _iter_workspace_files(workspace_root)
+    entries = []
+    diff_parts = []
+    for relative in sorted(set(source_files) | set(workspace_files)):
+        source_path = source_files.get(relative)
+        workspace_path = workspace_files.get(relative)
+        try:
+            before = source_path.read_bytes() if source_path is not None else None
+        except OSError as exc:
+            raise WorkspaceError(
+                ErrorCode.EXECUTION_ERROR,
+                f"读取文件失败：{relative}：{type(exc).__name__}: {exc}",
+            ) from exc
+        try:
+            after = workspace_path.read_bytes() if workspace_path is not None else None
+        except OSError as exc:
+            raise WorkspaceError(
+                ErrorCode.EXECUTION_ERROR,
+                f"读取文件失败：{relative}：{type(exc).__name__}: {exc}",
+            ) from exc
+        if before is not None and after is not None and before == after:
+            continue
+        if before is None:
+            status = "added"
+        elif after is None:
+            status = "deleted"
+        else:
+            status = "modified"
+        text, additions, deletions, binary = _file_diff(relative, status, before, after)
+        entries.append(
+            {
+                "path": relative,
+                "status": status,
+                "additions": additions,
+                "deletions": deletions,
+                "binary": binary,
+            }
+        )
+        diff_parts.append(text)
+    return "".join(diff_parts), entries
+
+
 def _remove_existing_target(target: Path) -> None:
     """Remove a pre-existing workspace target without following symlinks/junctions."""
     info = os.lstat(target)
@@ -203,9 +392,13 @@ def _remove_existing_target(target: Path) -> None:
         except OSError:
             os.rmdir(target)
     elif stat.S_ISDIR(info.st_mode):
-        shutil.rmtree(target)
+        remove_workspace_tree(target)
     else:
-        os.unlink(target)
+        try:
+            os.unlink(target)
+        except PermissionError:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+            os.unlink(target)
 
 
 def prepare_workspace(
@@ -271,17 +464,25 @@ def prepare_workspace(
     if not workspace_root_path.is_dir():
         raise WorkspaceError(ErrorCode.INVALID_ARGUMENT, f"workspace_root 不是目录：{workspace_root_path}")
 
-    ignore = shutil.ignore_patterns(*DEFAULT_IGNORE_PATTERNS)
+    def _ignore_copy(directory, names):
+        return {name for name in names if is_ignored_workspace_name(name)}
+
     try:
-        shutil.copytree(source, target, ignore=ignore)
+        shutil.copytree(source, target, ignore=_ignore_copy)
     except Exception as exc:
-        shutil.rmtree(target, ignore_errors=True)
+        try:
+            remove_workspace_tree(target)
+        except OSError:
+            pass
         raise WorkspaceError(
             ErrorCode.EXECUTION_ERROR,
             f"复制源仓库到工作区失败：{type(exc).__name__}: {exc}",
         ) from exc
 
     return target.resolve()
+
+
+create_workspace = prepare_workspace
 
 
 def safe_resolve(

@@ -41,6 +41,10 @@ htmlcov/
 # Project runtime state and local scratch space
 runtime/
 .tmp/
+.coding_agent_state/
+.coding_agent/
+.hg/
+.svn/
 *.db
 *.db-wal
 *.db-shm

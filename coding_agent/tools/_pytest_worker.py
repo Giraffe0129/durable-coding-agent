@@ -39,6 +39,14 @@ def _worker_environment() -> dict[str, str]:
     return environment
 
 
+def _workspace_import_paths(workspace) -> list[str]:
+    root = os.path.abspath(str(workspace))
+    source = os.path.join(root, "src")
+    if os.path.isdir(source):
+        return [source, root]
+    return [root]
+
+
 def _cleanup_workspace_modules(workspace) -> None:
     """Remove every sys.modules entry whose __file__ is inside workspace."""
     root = os.path.normcase(os.path.realpath(str(workspace)))
@@ -308,14 +316,17 @@ def _worker_main() -> int:
         if request.get("action") == "shutdown":
             break
         request_id = request.get("id")
+        request_cwd = None
         try:
             cwd = os.path.abspath(str(request.get("cwd") or home))
+            request_cwd = cwd
             os.chdir(cwd)
-            normalized_cwd = os.path.normcase(cwd)
-            sys.path[:] = [cwd] + [
+            import_paths = _workspace_import_paths(cwd)
+            import_keys = {os.path.normcase(os.path.abspath(entry)) for entry in import_paths}
+            sys.path[:] = import_paths + [
                 entry
                 for entry in base_sys_path
-                if os.path.normcase(os.path.abspath(entry)) != normalized_cwd
+                if os.path.normcase(os.path.abspath(entry)) not in import_keys
             ]
             _cleanup_workspace_modules(cwd)
             importlib.invalidate_caches()
@@ -354,6 +365,15 @@ def _worker_main() -> int:
         finally:
             sys.stdout = protocol_out
             sys.stderr = protocol_err
+            if request_cwd is not None:
+                try:
+                    _cleanup_workspace_modules(request_cwd)
+                except Exception:
+                    pass
+            try:
+                sys.path[:] = list(base_sys_path)
+            except Exception:
+                pass
             try:
                 os.chdir(home)
             except OSError:

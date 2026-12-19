@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import copy
 import os
-import shutil
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,7 +19,12 @@ from coding_agent.checkpoints import CheckpointBridge
 from coding_agent.dispatcher import DEFAULT_TOOL_SPECS, ToolDispatcher
 from coding_agent.llm import MockLLM, invoke_llm
 from coding_agent.prompts import SYSTEM_PROMPT
-from coding_agent.workspace import build_repo_map, prepare_workspace, validate_task_id
+from coding_agent.workspace import (
+    build_repo_map,
+    prepare_workspace,
+    remove_workspace_tree,
+    validate_task_id,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RUNTIME_ROOT = PROJECT_ROOT / "runtime" / "coding_app"
@@ -235,7 +239,10 @@ class CodingTaskRunner:
                 cursor_state=cursor,
             )
         except Exception:
-            shutil.rmtree(workspace, ignore_errors=True)
+            try:
+                remove_workspace_tree(workspace)
+            except OSError:
+                pass
             raise
         self.last_task_id = task_id
         return self._run_loop(

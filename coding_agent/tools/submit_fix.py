@@ -1,137 +1,19 @@
 """Submit a workspace fix as a unified diff pending confirmation."""
 from __future__ import annotations
 
-import difflib
-import fnmatch
-import os
 from pathlib import Path
 
 from coding_agent.tools._common import ToolFailure, failure_result, success_result
 from coding_agent.tools.base import ErrorCode, SideEffect, StageTimer, ToolMeta
-from coding_agent.workspace import (
-    DEFAULT_IGNORE_PATTERNS,
-    WorkspaceError,
-    safe_resolve,
-)
+from coding_agent.workspace import WorkspaceError, compute_workspace_diff, safe_resolve
 
 TOOL_NAME = "submit_fix"
 _REQUIRED_STAGES = ("diff_io",)
-_EXTRA_IGNORE = (
-    ".git",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".tox",
-    ".nox",
-    "venv",
-    "htmlcov",
-    ".coding_agent_state",
-    ".coding_agent",
-)
-_IGNORE_PATTERNS = DEFAULT_IGNORE_PATTERNS + _EXTRA_IGNORE
-
-
-def _is_ignored(name: str) -> bool:
-    return any(fnmatch.fnmatch(name, pattern) for pattern in _IGNORE_PATTERNS)
-
-
-def _iter_files(root: Path) -> dict[str, Path]:
-    files: dict[str, Path] = {}
-    for current, directories, names in os.walk(root, followlinks=False):
-        current_path = Path(current)
-        directories[:] = sorted(
-            name
-            for name in directories
-            if not _is_ignored(name) and not (current_path / name).is_symlink()
-        )
-        for name in sorted(names):
-            if _is_ignored(name):
-                continue
-            path = current_path / name
-            if path.is_symlink():
-                continue
-            files[path.relative_to(root).as_posix()] = path
-    return files
-
-
-def _read_bytes(path: Path) -> bytes:
-    try:
-        return path.read_bytes()
-    except OSError as exc:
-        raise ToolFailure(
-            ErrorCode.EXECUTION_ERROR,
-            f"读取文件失败：{path.name}：{type(exc).__name__}: {exc}",
-        ) from exc
-
-
-def _file_diff(relative: str, status: str, before, after):
-    """Return (unified_diff_text, additions, deletions, binary)."""
-    before_bytes = before if before is not None else b""
-    after_bytes = after if after is not None else b""
-    binary = b"\x00" in before_bytes or b"\x00" in after_bytes
-    old_label = f"a/{relative}" if before is not None else "/dev/null"
-    new_label = f"b/{relative}" if after is not None else "/dev/null"
-    if not binary:
-        try:
-            before_text = before_bytes.decode("utf-8")
-            after_text = after_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            binary = True
-    if binary:
-        text = f"Binary files {old_label} and {new_label} differ"
-        return text + "\n", 0, 0, True
-
-    diff_lines = list(
-        difflib.unified_diff(
-            before_text.splitlines(),
-            after_text.splitlines(),
-            fromfile=old_label,
-            tofile=new_label,
-            lineterm="",
-        )
-    )
-    additions = 0
-    deletions = 0
-    for line in diff_lines[2:]:
-        if line.startswith("+"):
-            additions += 1
-        elif line.startswith("-"):
-            deletions += 1
-    text = "\n".join(diff_lines)
-    if text:
-        text += "\n"
-    return text, additions, deletions, False
 
 
 def _build_diff(workspace_root: Path, source_root: Path):
-    source_files = _iter_files(source_root)
-    workspace_files = _iter_files(workspace_root)
-    entries = []
-    diff_parts = []
-    for relative in sorted(set(source_files) | set(workspace_files)):
-        source_path = source_files.get(relative)
-        workspace_path = workspace_files.get(relative)
-        before = _read_bytes(source_path) if source_path is not None else None
-        after = _read_bytes(workspace_path) if workspace_path is not None else None
-        if before is not None and after is not None and before == after:
-            continue
-        if before is None:
-            status = "added"
-        elif after is None:
-            status = "deleted"
-        else:
-            status = "modified"
-        text, additions, deletions, binary = _file_diff(relative, status, before, after)
-        entries.append(
-            {
-                "path": relative,
-                "status": status,
-                "additions": additions,
-                "deletions": deletions,
-                "binary": binary,
-            }
-        )
-        diff_parts.append(text)
-    return "".join(diff_parts), entries
+    """Backward-compatible shim around the shared workspace diff helper."""
+    return compute_workspace_diff(workspace_root, source_root)
 
 
 def submit_fix(workspace_dir, source_repo, summary: str) -> dict:

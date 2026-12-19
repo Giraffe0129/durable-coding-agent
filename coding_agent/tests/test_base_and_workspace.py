@@ -216,12 +216,28 @@ def test_prepare_workspace_copies_isolated_tree_and_skips_ignored_entries(tmp_pa
         "node_modules",
     ]
     assert DEFAULT_IGNORE_PATTERNS == (
+        ".git",
+        ".hg",
+        ".svn",
         "__pycache__",
         "*.pyc",
+        "*.pyo",
         ".pytest_cache",
-        ".venv",
-        ".venv-*",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".hypothesis",
+        ".venv*",
+        "venv",
         "node_modules",
+        "build",
+        "dist",
+        "*.egg-info",
+        ".tox",
+        ".nox",
+        ".eggs",
+        "htmlcov",
+        ".coding_agent_state",
+        ".coding_agent",
     )
     for relative in ignored_paths:
         assert not (target / relative).exists(), relative

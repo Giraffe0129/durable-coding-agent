@@ -43,12 +43,23 @@ _WARM_WORKERS_LOCK = threading.Lock()
 _MAX_WARM_WORKERS = 4
 
 
-def _pytest_environment() -> dict[str, str]:
+def _workspace_sys_path_entries(root: Path) -> list[str]:
+    source = root / "src"
+    if source.is_dir():
+        return [str(source), str(root)]
+    return [str(root)]
+
+
+def _pytest_environment(root: Path | None = None) -> dict[str, str]:
     environment = os.environ.copy()
     for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_CURRENT_TEST"):
         environment.pop(name, None)
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment["PYTHONIOENCODING"] = "utf-8"
+    if root is not None and (root / "src").is_dir():
+        prefix = os.pathsep.join(_workspace_sys_path_entries(root))
+        existing = environment.get("PYTHONPATH", "")
+        environment["PYTHONPATH"] = prefix + (os.pathsep + existing if existing else "")
     return environment
 
 
@@ -260,7 +271,7 @@ def _run_subprocess(root: Path, pytest_args: list[str], timeout_sec: float):
         completed = subprocess.run(
             command,
             cwd=str(root),
-            env=_pytest_environment(),
+            env=_pytest_environment(root),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -355,9 +366,22 @@ def run_pytest(
             tail = "\n".join(lines[-MAX_TAIL_LINES:])
             truncated = len(lines) > MAX_TAIL_LINES
 
-        hint = ""
+        hint_parts: list[str] = []
+        if exit_code == 2:
+            hint_parts.append(
+                "pytest 收集阶段失败（collection error，exit_code=2，常见为 SyntaxError / ImportError）："
+                "请根据 tail 中的报错栈，用 apply_patch 修复对应源码或导入，再运行 run_pytest。"
+            )
+        elif exit_code == 5:
+            hint_parts.append(
+                "pytest 未收集到任何测试（exit_code=5）：请检查 target 路径是否正确"
+                "（如 tests、tests/test_x.py::test_name），以及测试文件名是否符合 pytest 规则。"
+            )
         if truncated:
-            hint = f"pytest 输出超过 {MAX_TAIL_LINES} 行，仅保留最后 {MAX_TAIL_LINES} 行。"
+            hint_parts.append(
+                f"pytest 输出超过 {MAX_TAIL_LINES} 行，仅保留最后 {MAX_TAIL_LINES} 行。"
+            )
+        hint = " ".join(hint_parts)
         data = {
             "exit_code": exit_code,
             "summary": summary,

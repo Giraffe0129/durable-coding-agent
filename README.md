@@ -74,7 +74,7 @@ Copy-Item .env.example .env
 
 真实 API 调用会产生费用；未经确认的 `submit_fix` 不会直接完成，必须显式 `confirm --approve`。`--reject --comment "反馈"` 会把反馈写回上下文并转入 `running`，之后用 `resume` 继续；评论为 `取消` 时任务转为 `cancelled`。
 
-### 3. 接入外部开源仓库
+### 3. 接入外部开源仓库（PowerShell 示例）
 
 以 `SWE-agent/test-repo` 为例（克隆只在本地进行，不随仓库分发）：
 
@@ -129,7 +129,7 @@ SQLite 运行态使用 `task_runs`、`step_attempts`、`action_checkpoints` 三�
 - `search_code`：优先系统 `rg`，无则纯 Python `pathlib + re` 降级；跳过 `.git`、`__pycache__`、`.venv*`、`node_modules` 与二进制文件。
 - `apply_patch`：`old_str` 唯一精确匹配，0 次 `PATCH_NOT_FOUND`，多次 `PATCH_AMBIGUOUS` 且绝不写入；成功写入走 `CheckpointHook` 并返回 `meta.checkpoint_id`；写入 `.py` 后立刻 `ast.parse()`，返回 `data.syntax_check`（语法错误仍保留写入与有效 checkpoint，可回滚；hint 提醒先修语法再跑测试）。
 - `run_pytest`：默认 `WarmPytestWorker` 常驻子进程（复用 Python/pytest、每轮清理 workspace 内的 `sys.modules` 与缓存、超时自动 kill 并回退 `subprocess.run`）；`fail_fast=True` 追加 `-x`；`extra_args` 只允许白名单安全项；返回 `data.runner_mode`。
-- `submit_fix`：`difflib.unified_diff` 对比工作区/母本，不依赖 `.git`；`requires_confirm=True` 并返回 pending diff。
+- `submit_fix`：`compute_workspace_diff()` 对比工作区/母本（忽略 VCS/缓存/构建产物，不依赖外部 diff 工具）；`requires_confirm=True` 并返回 pending diff。
 
 所有工具返回统一 `ToolResult.to_dict()` 的 7 键结构（`ok/tool/data/error/hint/meta/timing_ms`）；`safe_resolve` 拦截 NUL、绝对路径、盘符/UNC、`..`、外部 symlink/junction 与 Windows 保留设备名等越界写法。
 
@@ -160,6 +160,13 @@ SQLite 运行态使用 `task_runs`、`step_attempts`、`action_checkpoints` 三�
 
 `OpenAICompatibleLLMClient` 使用 `http.client.HTTPConnection/HTTPSConnection` 做线程安全的长连接复用；支持自定义端口、路径前缀与环境代理（CONNECT 隧道）。服务端空闲断连时只对连接层异常关闭重连并重试一次，4xx/5xx 不重试。`MockLLM` 与 `mock_usage_sequence()` 提供完全离线、确定性的演示与测试。
 
+
+### 外部开源仓库适配（阶段 6）
+
+- `DEFAULT_IGNORE_PATTERNS` 扩展到 `.git/.hg/.svn`、`.venv*`、`venv`、`node_modules`、`__pycache__`、`.pytest_cache/.mypy_cache/.ruff_cache`、`build`、`dist`、`*.egg-info`、`.tox`、`.nox`、`htmlcov` 等；`prepare_workspace`/`create_workspace`、`compute_workspace_diff()` 与 `submit_fix` 共用它，所以母本的 `.git` 与缓存不会被误报成删除；Windows 下覆盖/删除只读文件也做了处理。
+- `run_pytest` 与 `WarmPytestWorker` 自动检测 `<workspace>/src`：存在时将 `[<workspace>/src, <workspace>]` 放在 `sys.path` 最前，subprocess 路径同步以 `PYTHONPATH` 前缀注入并保留原有环境；worker 每轮清理 workspace 与 src 下的模块并恢复 `sys.path`/cwd。
+- pytest `exit_code=2`（collection error，例如 SyntaxError / ImportError）与 `exit_code=5`（未收集到测试）仍返回 `ok=True` 与裁剪 tail，并在 hint 中给出修复或检查 target 的指导；不会当成工具执行错误或触发 worker 重启。
+
 ## 实测性能基准
 
 以下为本机（Windows，CPython 3.12.4）上用 `scripts/bench_coding_tools.py` 在 `mini_billing` 工作区副本的实测；50 samples / 3 warmups，单位 ms，数值会随主机负载与文件缓存波动。
@@ -174,13 +181,34 @@ SQLite 运行态使用 `task_runs`、`step_attempts`、`action_checkpoints` 三�
 
 `run_pytest` 在 `mini_billing` 上的冷/热对比：`subprocess cold` wall 2723.732 ms；`warm_worker first`（含 Python/pytest 启动）2861.714 ms；`warm_worker hot` 447.135 ms，相对 cold 约 **6.09x**。热执行复用解释器与 pytest，但仍会在每轮清理 workspace 内的模块缓存。
 
+
+### 真实云端运行 A/B 与外部仓库实测
+
+以下为实际 `--llm live` 运行记录（任务运行态未随仓库分发）：
+
+**mini_billing A/B 提速对比**
+
+| 任务 | 步数 | 端到端耗时 | run_pytest | Prompt tokens | KV Cache |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `mini-live-002` | 5 | 6.90 s | 2.52 s | 15,145 | 79.41% |
+| `mini-live-003` | 4 | 5.25 s | 1.63 s | 12,454 | 峰值 93.98% |
+
+- 端到端提速 **23.9%**；Prompt tokens 下降 **17.8%**。
+
+**外部开源仓库真题：`SWE-agent/test-repo` / `swe-test-001`**
+
+- 8 步，总耗时 **8.72 s**；准确修复 `src/testpkg/missing_colon.py` 与 `tests/missing_colon.py`。
+- `run_pytest` 从首次 **2,218 ms** 降至热执行 **360 ms**（**6.1x**）。
+- 全局 KV Cache 命中率 **85.06%**（峰值 **92.80%**）。
+- 离线重放 `consistent=True`。
+
 ## 测试
 
 ```powershell
 & $py -X utf8 -B -m pytest coding_agent/tests -q -p no:cacheprovider -rs
 ```
 
-当前基线：`114 passed, 1 skipped`（跳过项是 Windows 上无创建文件符号链接权限的兼容性用例）。全部单测离线，不发起真实外网 API 请求。测试中出现的 key 名称与 `test-key` 等均为占位值，没有真实凭据。
+当前基线：`121 passed, 1 skipped`（含阶段 6 外部仓库适配 7 项；跳过项是 Windows 上无创建文件符号链接权限的兼容性用例）。全部单测离线，不发起真实外网 API 请求。测试中出现的 key 名称与 `test-key` 等均为占位值，没有真实凭据。
 
 ## 隐私与安全
 
