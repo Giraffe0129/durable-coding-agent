@@ -1,0 +1,3 @@
+# Runtime: Python standard library only; no third-party runtime dependencies.
+# Tests use pytest (offline).
+pytest>=7.4
